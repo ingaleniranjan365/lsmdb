@@ -51,9 +51,10 @@ public class HttpRoutes {
                                         .setStatusCode(BAD_REQUEST.code())
                                         .end(routingContext.failure().getMessage());
                         } else {
+                                int status = routingContext.statusCode();
                                 routingContext.response()
-                                        .setStatusCode(routingContext.statusCode())
-                                        .end("Internal server error");
+                                        .setStatusCode(status > 0 ? status : 500)
+                                        .end(status >= 500 || status <= 0 ? "Internal server error" : "Request failed");
                         }
                 };
         }

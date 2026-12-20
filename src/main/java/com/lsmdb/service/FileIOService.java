@@ -5,7 +5,6 @@ import com.lsmdb.SegmentConfig;
 import com.lsmdb.entity.Metadata;
 import com.lsmdb.entity.Segment;
 import com.lsmdb.entity.SegmentIndex;
-import com.lsmdb.exception.PayloadTooLargeException;
 import io.vertx.core.buffer.Buffer;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
@@ -15,12 +14,11 @@ import org.springframework.util.SerializationUtils;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.RandomAccessFile;
-import java.math.BigInteger;
-import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
@@ -36,6 +34,9 @@ public class FileIOService {
         private final int metadataSize;
         private final int inMemoryRecordCntHardLimit;
 
+        /**
+         * @param walPath the legacy fixed-slot WAL file (read once on upgrade, see StateLoader)
+         */
         public FileIOService(final String walPath, final int buffer_size,
                              int inMemoryRecordCntHardLimit) {
                 wal_file = new File(walPath);
@@ -44,10 +45,13 @@ public class FileIOService {
                 this.inMemoryRecordCntHardLimit = inMemoryRecordCntHardLimit;
         }
 
+        /**
+         * Writes the memtable as a segment plus its index. Throws if anything fails, so the caller keeps the WAL.
+         */
         public SegmentIndex persist(
                 final Segment segment,
                 final Map<String, ImmutablePair<Instant, Buffer>> memTable
-        ) {
+        ) throws IOException {
                 final Map<String, Metadata> index = new HashMap<>();
                 var segmentBuffer = Buffer.buffer();
 
@@ -60,36 +64,42 @@ public class FileIOService {
                         index.put(id, metadata);
                 }
 
-                File segmentFile = new File(segment.getSegmentPath());
-                try {
-                        FileUtils.writeByteArrayToFile(segmentFile, segmentBuffer.getBytes(), true);
-                } catch (IOException e) {
-                        e.printStackTrace();
-                }
+                // Segment numbers are never reused, so overwrite (not append): offsets start at 0.
+                writeAtomically(new File(segment.getSegmentPath()), segmentBuffer.getBytes());
                 final var segmentIndex = new SegmentIndex(segment, index);
-                persistIndex(segment.getIndexPath(), SerializationUtils.serialize(segmentIndex));
+                writeAtomically(new File(segment.getIndexPath()), SerializationUtils.serialize(segmentIndex));
                 return segmentIndex;
+        }
+
+        /**
+         * Write to a temp file and rename over the target, so a crash never leaves a truncated file behind.
+         */
+        public static void writeAtomically(final File target, final byte[] bytes) throws IOException {
+                var parent = target.getAbsoluteFile().getParentFile();
+                if (!parent.exists() && !parent.mkdirs() && !parent.exists()) {
+                        throw new IOException("Failed to create directory " + parent);
+                }
+                var tmp = new File(parent, target.getName() + ".tmp");
+                FileUtils.writeByteArrayToFile(tmp, bytes);
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
         }
 
         public void persistConfig(final String configPath, final SegmentConfig config) {
                 try {
-                        var json = mapper.writeValueAsString(config);
-                        FileOutputStream outputStream = new FileOutputStream(configPath);
-                        outputStream.write(json.getBytes());
-                        outputStream.close();
+                        writeAtomically(new File(configPath), mapper.writeValueAsBytes(config));
                 } catch (IOException exception) {
-                        exception.printStackTrace();
+                        throw new IllegalStateException("Failed to persist segment config", exception);
                 }
         }
 
         public byte[] readBytes(final String path, final Metadata metadata) throws IOException {
-                RandomAccessFile raf = null;
-                raf = new RandomAccessFile(path, "r");
-                raf.seek(metadata.getOffset());
-                byte[] in = new byte[(int) metadata.getSize()];
-                raf.read(in, 0, (int) metadata.getSize());
-                raf.close();
-                return in;
+                try (RandomAccessFile raf = new RandomAccessFile(path, "r")) {
+                        raf.seek(metadata.getOffset());
+                        byte[] in = new byte[(int) metadata.getSize()];
+                        raf.readFully(in);
+                        return in;
+                }
         }
 
         public Optional<SegmentConfig> getSegmentConfig(final String path) {
@@ -103,57 +113,20 @@ public class FileIOService {
         }
 
         public Optional<SegmentIndex> getIndex(String path) {
-                try {
-                        File file = new File(path);
-                        var in = FileUtils.readFileToByteArray(file);
-                        ByteArrayInputStream bis = new ByteArrayInputStream(in);
-                        ObjectInputStream ois = new ObjectInputStream(bis);
+                var file = new File(path);
+                if (!file.exists()) {
+                        return Optional.empty();
+                }
+                try (var ois = new ObjectInputStream(new ByteArrayInputStream(FileUtils.readFileToByteArray(file)))) {
                         return Optional.of((SegmentIndex) ois.readObject());
                 } catch (IOException | ClassNotFoundException e) {
-                        e.printStackTrace();
+                        log.error("Unreadable segment index {}", path, e);
                         return Optional.empty();
                 }
         }
 
-        public Optional<Buffer> getPayload(final String path, final Metadata metadata) {
-                try {
-                        var in = readBytes(path, metadata);
-                        return Optional.of(Buffer.buffer(in));
-                } catch (IOException e) {
-                        e.printStackTrace();
-                        return Optional.empty();
-                }
-        }
-
-        public void persistIndex(final String newIndexPath, final byte[] indicesBytes) {
-                try {
-                        var newIndexFile = new File(newIndexPath);
-                        FileUtils.writeByteArrayToFile(newIndexFile, indicesBytes);
-                } catch (IOException | RuntimeException ex) {
-                        ex.printStackTrace();
-                }
-        }
-
-        public boolean writeAheadLog(Buffer payload) {
-                var len = payload.length();
-                if (len > 1000) {
-                        throw new PayloadTooLargeException("Payload larger than 1000 bytes");
-                }
-                var bytes = payload.getBytes();
-                int paddingSize = Math.max(0, buffer_size - len);
-                var byteBuffer = ByteBuffer.allocate(metadataSize + buffer_size);
-                byteBuffer.putInt(len);
-                byteBuffer.put(bytes);
-                if (paddingSize > 0) {
-                        byteBuffer.put(new byte[paddingSize]);
-                }
-                try {
-                        FileUtils.writeByteArrayToFile(wal_file, byteBuffer.array(), true);
-                        return true;
-                } catch (IOException e) {
-                        e.printStackTrace();
-                        return false;
-                }
+        public void persistIndex(final String newIndexPath, final byte[] indicesBytes) throws IOException {
+                writeAtomically(new File(newIndexPath), indicesBytes);
         }
 
         public int getRecordSize() {

@@ -2,21 +2,17 @@ package com.lsmdb.service;
 
 import com.lsmdb.entity.Metadata;
 import com.lsmdb.entity.SegmentIndex;
-import com.lsmdb.entity.merge.HeapElement;
-import org.apache.commons.io.FileUtils;
-import org.apache.commons.lang3.tuple.ImmutablePair;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
-import java.util.Enumeration;
+import java.io.RandomAccessFile;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
-
-import static com.lsmdb.entity.merge.HeapElement.getHeapElementComparator;
-import static com.lsmdb.entity.merge.HeapElement.isIdPresentInList;
+import java.util.TreeMap;
 
 public class MergeService {
 
@@ -26,87 +22,52 @@ public class MergeService {
                 this.fileIOService = fileIOService;
         }
 
-        public Map<String, Metadata> merge(
-                List<ImmutablePair<Enumeration<String>, SegmentIndex>> segmentIndexEnumeration,
-                final String mergeSegmentPath
-        )
+        private record Winner(int segment, Metadata metadata) {
+        }
+
+        /**
+         * Merges segments into one, keeping the newest version of every key.
+         *
+         * @param newestFirst segment indices ordered newest first (the order of the in-memory deque)
+         * @return the merged index, keys in sorted order
+         */
+        public Map<String, Metadata> merge(final List<SegmentIndex> newestFirst, final String mergeSegmentPath)
                 throws IOException {
-                var mergeSegment = new File(mergeSegmentPath);
-                final Map<String, Metadata> mergedSegmentIndex = new LinkedHashMap<>();
-                var heap = new PriorityQueue<>(getHeapElementComparator());
-
-                heap.addAll(getSeedElements(segmentIndexEnumeration));
-
-                var last = new HeapElement("", -1);
-                while (!heap.isEmpty()) {
-                        var candidate = findNextCandidate(segmentIndexEnumeration, heap, last);
-                        if (couldNotFindNextElementToProcess(heap, last, candidate)) {
-                                break;
-                        }
-                        var segmentIndex = segmentIndexEnumeration.get(candidate.getIndex()).right;
-                        var metadata = segmentIndex.getIndex().get(candidate.getId());
-                        var in = fileIOService.readBytes(
-                                segmentIndex.getSegment().getSegmentPath(),
-                                metadata
-                        );
-                        mergedSegmentIndex.put(candidate.getId(),
-                                new Metadata(mergeSegment.length(), in.length, metadata.getInstant()));
-                        FileUtils.writeByteArrayToFile(mergeSegment, in, true);
-
-                        addNextHeapElementForSegment(segmentIndexEnumeration, heap, candidate);
-                        last = candidate;
-                }
-                return mergedSegmentIndex;
-        }
-
-        private HeapElement findNextCandidate(
-                List<ImmutablePair<Enumeration<String>, SegmentIndex>> segmentIndexEnumeration,
-                PriorityQueue<HeapElement> heap, HeapElement last) {
-                var next = heap.remove();
-                while (next.getId().equals(last.getId())) {
-                        addNextHeapElementForSegment(segmentIndexEnumeration, heap, next);
-                        if (heap.isEmpty()) {
-                                break;
-                        }
-                        next = heap.remove();
-                }
-                return next;
-        }
-
-        private boolean couldNotFindNextElementToProcess(PriorityQueue<HeapElement> heap, HeapElement last,
-                                                         HeapElement next) {
-                return heap.isEmpty() && next.getId().equals(last.getId());
-        }
-
-        private void addNextHeapElementForSegment(
-                List<ImmutablePair<Enumeration<String>, SegmentIndex>> segmentIndexEnumeration,
-                PriorityQueue<HeapElement> heap, HeapElement next) {
-                var iterator = segmentIndexEnumeration.get(next.getIndex()).left;
-                if (iterator.hasMoreElements()) {
-                        heap.add(new HeapElement(iterator.nextElement(), next.getIndex()));
-                }
-        }
-
-        private LinkedList<HeapElement> getSeedElements(
-                List<ImmutablePair<Enumeration<String>, SegmentIndex>> segmentIndexEnumeration) {
-                var firstElements = new LinkedList<HeapElement>();
-                int itr = 0;
-                while (itr < segmentIndexEnumeration.size()) {
-                        var next = new HeapElement(segmentIndexEnumeration.get(itr).left.nextElement(), itr);
-                        while (isIdPresentInList(firstElements, next.getId())) {
-                                if (segmentIndexEnumeration.get(itr).left.hasMoreElements()) {
-                                        next = new HeapElement(segmentIndexEnumeration.get(itr).left.nextElement(),
-                                                itr);
-                                } else {
-                                        break;
+                final var winners = new TreeMap<String, Winner>();
+                for (int s = 0; s < newestFirst.size(); s++) {
+                        for (var e : newestFirst.get(s).getIndex().entrySet()) {
+                                var current = winners.get(e.getKey());
+                                // newer segment wins; an older segment only wins with a strictly newer timestamp
+                                if (current == null || e.getValue().getInstant().isAfter(current.metadata.getInstant())) {
+                                        winners.put(e.getKey(), new Winner(s, e.getValue()));
                                 }
                         }
-                        if (!isIdPresentInList(firstElements, next.getId())) {
-                                firstElements.add(next);
-                        }
-                        itr += 1;
                 }
-                return firstElements;
-        }
 
+                final Map<String, Metadata> mergedIndex = new LinkedHashMap<>();
+                final Map<Integer, RandomAccessFile> sources = new HashMap<>();
+                var mergeSegment = new File(mergeSegmentPath);
+                try (var out = new BufferedOutputStream(new FileOutputStream(mergeSegment, false), 1 << 16)) {
+                        long offset = 0;
+                        for (var e : winners.entrySet()) {
+                                var w = e.getValue();
+                                var raf = sources.get(w.segment);
+                                if (raf == null) {
+                                        raf = new RandomAccessFile(newestFirst.get(w.segment).getSegment().getSegmentPath(), "r");
+                                        sources.put(w.segment, raf);
+                                }
+                                var bytes = new byte[(int) w.metadata.getSize()];
+                                raf.seek(w.metadata.getOffset());
+                                raf.readFully(bytes);
+                                out.write(bytes);
+                                mergedIndex.put(e.getKey(), new Metadata(offset, bytes.length, w.metadata.getInstant()));
+                                offset += bytes.length;
+                        }
+                } finally {
+                        for (var raf : sources.values()) {
+                                raf.close();
+                        }
+                }
+                return mergedIndex;
+        }
 }

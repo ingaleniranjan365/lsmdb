@@ -3,20 +3,18 @@ package com.lsmdb;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lsmdb.entity.SegmentIndex;
 import com.lsmdb.service.FileIOService;
-import io.vertx.core.buffer.Buffer;
-import org.apache.commons.lang3.tuple.ImmutablePair;
+import com.lsmdb.service.WriteAheadLog;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.List;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.ConcurrentSkipListMap;
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 public class StateLoader {
 
@@ -68,56 +66,44 @@ public class StateLoader {
                 return indices;
         }
 
-        public ConcurrentSkipListMap<String, ImmutablePair<Instant, Buffer>> getMemTableFromWAL() {
-                try {
-                        var wal = new RandomAccessFile(walPath, "r");
-                        var walLen = wal.length();
+        /**
+         * Reads the legacy fixed-slot WAL ({@code data/wal}, written by earlier versions): its newest records, up to
+         * the in-memory hard limit, in log order. Handles logs shorter than the window (the old reader threw
+         * EOFException there and recovered nothing) and skips incomplete or unparsable slots.
+         */
+        public List<WriteAheadLog.Entry> readLegacyWal() {
+                var file = new File(walPath);
+                if (!file.exists()) {
+                        return List.of();
+                }
+                var entries = new ArrayList<WriteAheadLog.Entry>();
+                try (var wal = new RandomAccessFile(file, "r")) {
                         var recordSize = fileIOService.getRecordSize();
-                        var inMemoryRecordsCnt = fileIOService.getInMemoryRecordCntHardLimit();
-                        var walSizeToRead = inMemoryRecordsCnt * recordSize;
-                        var startOffset = Math.max(0, walLen - walSizeToRead);
-                        var walBytes = new byte[walSizeToRead];
-                        wal.seek(startOffset);
-                        wal.readFully(walBytes);
-                        var records = IntStream.range(0, inMemoryRecordsCnt)
-                                .parallel()
-                                .mapToObj(i -> {
-                                        int startIndex = i * recordSize;
-                                        int endIndex = Math.min(startIndex + recordSize, walBytes.length);
-                                        return Arrays.copyOfRange(walBytes, startIndex, endIndex);
-                                }).map(
-                                        b -> {
-                                                try {
-                                                        var payloadLen = ByteBuffer.wrap(b, 0, Integer.BYTES).getInt();
-                                                        var payloadBytes = Arrays.copyOfRange(b, Integer.BYTES,
-                                                                payloadLen + Integer.BYTES);
-                                                        var timestamp =
-                                                                Instant.parse(mapper.readTree(payloadBytes).get(
-                                                                        "timestamp").toString().replace("\"", ""));
-                                                        var id = mapper.readTree(payloadBytes).get("id").toString()
-                                                                .replace("\"", "");
-                                                        return ImmutablePair.of(id, ImmutablePair.of(timestamp,
-                                                                Buffer.buffer(payloadBytes)));
-                                                } catch (IOException e) {
-                                                        e.printStackTrace();
-                                                }
-                                                return ImmutablePair.of("",
-                                                        ImmutablePair.of(Instant.MIN, Buffer.buffer("")));
+                        long records = wal.length() / recordSize;
+                        long first = Math.max(0, records - fileIOService.getInMemoryRecordCntHardLimit());
+                        var slot = new byte[recordSize];
+                        wal.seek(first * recordSize);
+                        for (long r = first; r < records; r++) {
+                                wal.readFully(slot);
+                                try {
+                                        var payloadLen = ByteBuffer.wrap(slot, 0, Integer.BYTES).getInt();
+                                        if (payloadLen <= 0 || payloadLen > recordSize - Integer.BYTES) {
+                                                continue;
                                         }
-                                ).collect(Collectors.toMap(
-                                        ImmutablePair::getLeft,
-                                        ImmutablePair::getRight,
-                                        (existingValue, newValue) -> {
-                                                Instant existingTimestamp = existingValue.getLeft();
-                                                Instant newTimestamp = newValue.getLeft();
-                                                return existingTimestamp.isAfter(newTimestamp) ? existingValue : newValue;
-                                        }
-                                ));
-                        return new ConcurrentSkipListMap<>(records);
-                } catch (RuntimeException | IOException e) {
+                                        var payloadBytes = Arrays.copyOfRange(slot, Integer.BYTES,
+                                                payloadLen + Integer.BYTES);
+                                        var json = mapper.readTree(payloadBytes);
+                                        var timestamp = Instant.parse(json.get("timestamp").asText());
+                                        var id = json.get("id").asText();
+                                        entries.add(new WriteAheadLog.Entry(id, timestamp, payloadBytes));
+                                } catch (IOException | RuntimeException e) {
+                                        // unparsable slot: skip it
+                                }
+                        }
+                } catch (IOException e) {
                         e.printStackTrace();
                 }
-                return new ConcurrentSkipListMap<>();
+                return entries;
         }
 
 }

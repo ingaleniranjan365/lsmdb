@@ -1,15 +1,22 @@
 package com.vertx.http;
 
+import com.lsmdb.exception.HardLimitBreachedException;
+import com.lsmdb.exception.PayloadTooLargeException;
 import com.lsmdb.service.LSMService;
 import io.vertx.core.Vertx;
 import io.vertx.ext.web.RoutingContext;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.Optional;
 
+import static io.netty.handler.codec.http.HttpResponseStatus.BAD_REQUEST;
+import static io.netty.handler.codec.http.HttpResponseStatus.INTERNAL_SERVER_ERROR;
 import static io.netty.handler.codec.http.HttpResponseStatus.NOT_FOUND;
 import static io.netty.handler.codec.http.HttpResponseStatus.OK;
+import static io.netty.handler.codec.http.HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE;
+import static io.netty.handler.codec.http.HttpResponseStatus.SERVICE_UNAVAILABLE;
 
 @Slf4j
 public class HttpHandler {
@@ -27,17 +34,35 @@ public class HttpHandler {
                 final var timestamp = context.pathParam("timestamp");
                 // TODO : Verify payload for present of timestamp and id
                 final var payload = context.body().buffer();
+                // insert() returns only once the write is in the WAL and the memtable; only then acknowledge.
                 vertx.executeBlocking(
-                        fut -> fut.complete(lsmService.insert(id, Instant.parse(timestamp), payload)),
+                        fut -> {
+                                lsmService.insert(id, Instant.parse(timestamp), payload).join();
+                                fut.complete();
+                        },
                         false,
                         res -> {
                                 if (res.succeeded()) {
                                         context.response().setStatusCode(OK.code()).end();
                                 } else {
-                                        context.fail(res.cause());
+                                        log.error("Write failed for id {}", id, res.cause());
+                                        context.fail(statusFor(res.cause()), res.cause());
                                 }
                         }
                 );
+        }
+
+        private static int statusFor(final Throwable cause) {
+                if (cause instanceof PayloadTooLargeException) {
+                        return REQUEST_ENTITY_TOO_LARGE.code();
+                }
+                if (cause instanceof HardLimitBreachedException) {
+                        return SERVICE_UNAVAILABLE.code();
+                }
+                if (cause instanceof DateTimeParseException || cause instanceof IllegalArgumentException) {
+                        return BAD_REQUEST.code();
+                }
+                return INTERNAL_SERVER_ERROR.code();
         }
 
         public void handleRead(final RoutingContext context) {

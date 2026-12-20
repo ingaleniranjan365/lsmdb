@@ -20,7 +20,7 @@ public class SegmentService {
                 return new SegmentConfig(segmentConfig.getSegmentsPath(), segmentConfig.getCount());
         }
 
-        public Segment getNewSegment() {
+        public synchronized Segment getNewSegment() {
                 segmentConfig.setCount(segmentConfig.getCount() + 1);
                 var newSegmentName = getSegmentName(segmentConfig.getCount());
                 var newSegmentPath = getPathForSegment(newSegmentName);
