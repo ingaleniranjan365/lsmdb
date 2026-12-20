@@ -1,79 +1,88 @@
-# Key-Value Database Implementation(s) in Java
+# LSM-DB
 
-## Problem Statement
+### A key-value database in Java, built on a log-structured merge tree, that keeps the newest value for every key.
 
-Implement a generic key-value database in Java that fulfills the following requirements:
+Written in 2023 for a database-building competition: store the latest value for each key, with values arriving out
+of order, using memory for only a quarter of the data, and survive restarts and crashes. In December 2026 it became
+the test bed for [prodproxy](https://github.com/ingaleniranjan365/prodproxy): AI coding agents were given its real
+bugs, under production-like traffic, and a hidden judge tested their fixes. The fixes that held are on `main`.
 
-#### PUT /element/:id/timestamp/:timestamp
+![How LSM-DB stores and finds values: writes go to the log and the memtable, then to segment files; reads check the memtable, then segments newest first; a merge and a recovery step run alongside](docs/img/architecture.svg)
 
-Endpoint for inserting data (key-value pair) into the database.
+## Quick start
 
-- `id`: A path parameter that can be any string (e.g., id0005214), which serves as the key.
-- `timestamp`: A timestamp in the format "yyyy-MM-dd'T'HH:mm:ss'Z'" (e.g., 2023-07-31T12:42:59Z"), which corresponds to the timestamp for the value being sent.
-- Value: The value for the key `id` should be sent as a request body in JSON format.
-- Request body must not exceed 1000 bytes.
+Needs Java 17 or newer.
 
-Request body example:
-```json
-{
-	"vendor_id": 1,
-	"passenger_count": 1,
-	"pickup_longitude": -74.00548553466797,
-	"pickup_latitude": 40.72861862182617,
-	"id": "id0015493",
-	"pickup_datetime": "2016-06-12T05:11:44Z",
-	"store_and_fwd_flag": "N",
-	"trip_duration": "2451",
-	"dropoff_longitude": -73.9604045545196,
-	"dropoff_latitude": 40.76793310379328,
-	"dropoff_datetime": "2016-01-03T19:53:41Z",
-	"lon": -73.9604045545196,
-	"lat": 40.76793310379328,
-	"timestamp": "2016-01-03T19:53:41Z"
-}
+```bash
+./gradlew shadowJar
+java -jar build/libs/com.lsmdb-vertx-fat.jar          # HTTP on the port in conf/config.json (8081); data under ~/data
+
+curl -X PUT localhost:8081/element/id0001/timestamp/2026-12-20T10:00:00Z -H 'Content-Type: application/json' -d '{"campaigns":[1,2,3]}'
+curl localhost:8081/latest/element/id0001
 ```
 
-#### GET /latest/element/:id
+| Endpoint | What it does |
+|---|---|
+| `PUT /element/:id/timestamp/:timestamp` | Stores a JSON value for a key, unless the key already has a newer timestamp. OK only once the value is in the write-ahead log and the memtable |
+| `GET /latest/element/:id` | The value with the newest timestamp for the key, or 404 |
 
-Endpoint for retrieving the latest value (value with the latest timestamp) associated with the given key.
+The original brief, with its performance tests, is in [docs/COMPETITION.md](docs/COMPETITION.md).
 
-- `id`: Path parameter representing the key.
+## Original and fixed, measured
 
-#### Implementation constraints and expectations 
+The same judge, the same machine, one after the other. The baseline is LSM-DB as the experiments found it
+(branch [`as-judged`](https://github.com/ingaleniranjan365/lsmdb/tree/as-judged)); `main` adds the fixes below.
+Numbers are from [prodproxy's LSM-DB run 5](https://github.com/ingaleniranjan365/prodproxy/blob/main/examples/lsmdb/results/20261220-run5-big-values/README.md).
 
-Database is only expected to store the latest value received so far for a key and should be able to return the latest value received so far for any key ever written(inserted) to the database.
+| | as-judged | main |
+|---|---|---|
+| Keys lost after a clean restart (of 15,000) | 9,678 | **0** |
+| Keys lost after kill -9 mid-write (of 15,000) | 6,940 | **0** |
+| Values of 1.5–4.5 KB acknowledged, then lost (of 90) | 90 | **0** |
+| Requests per second, mixed traffic (median of 3) | 1,133 | **1,617** |
+| Write latency p50 / p95 / p99 (ms) | 28.0 / 51.1 / 63.6 | **19.6 / 33.4 / 42.0** |
 
-Database will have enough memory to store all the keys being written to the database but might not have enough memory to store all values being written to the database. You can assume that the database can only be guaranteed to have enough memory to store 25% of the all values being written to it.
+## The bugs, and who found them
 
-For each key to be stored in the database, there might be anywhere between 1 to 200 requests with values at different timestamps (and the database doesn’t necessarily receive these values in order of timestamps).  
+Each bug was given to two copies of Claude Code with the same short ticket: one plain, one with prodproxy. The judge
+never showed them its tests.
 
-Against the same key, the database might receive a value with an older timestamp while the existing value against the key in the database has a more recent timestamp, in such cases the received value should be ignored and not replaced against the existing value (with a more recent timestamp).
+| Bug | How it showed in production | Status on `main` |
+|---|---|---|
+| The server said OK before the write happened, so failures were invisible | reads right after an OK came back empty | fixed, verified |
+| Restart recovery failed on a short write-ahead log, so writes not yet in a segment were lost | keys missing or stale after every deploy and crash | fixed, verified (0 lost) |
+| The log had fixed 1,000-byte records; bigger values got OK and were dropped | a few frames always came back empty | fixed, verified (0 lost) |
+| The merge assumed keys were sorted and compared segment numbers as text ("10" < "2") | old values came back after merges | fixed; not yet re-judged on this exact code |
+| Flushes and merges could take the same segment number; files were rewritten in place | rare corruption after a crash | fixed; not yet re-judged |
 
-The database should be able to persist data across restarts.
+Found and fixed across prodproxy's [LSM-DB runs 1–5](https://github.com/ingaleniranjan365/prodproxy/blob/main/docs/EXPERIMENTS.md).
+The code on `main` is run 5's prodproxy version, applied unchanged (commit message lists the changes). On bugs whose
+cause was visible in the code, both agents fixed them. On the big values, where only production showed how big
+values get, the agent with prodproxy fixed it both times and the plain agent once in two: the brief's 1,000-byte
+limit made rejecting big values look correct.
 
-Database should have a mechanism for crash recovery in case of unexpected termination.
+## Branches
 
-Database should be as performant as possible
+| Branch | What it is |
+|---|---|
+| `main` | the fixed database (this README) |
+| [`as-judged`](https://github.com/ingaleniranjan365/lsmdb/tree/as-judged) | exactly the code prodproxy's experiments judged: the 2023 code with build updates for newer JDKs, no database changes. Kept so the experiments can be rerun |
+| `FixedSizedSegments`, `simple-impl`, `niranjan` | earlier designs from 2023 |
 
-You can’t use any of the existing databases to implement this database.
+The repository also holds two earlier variants from the competition (`src/main/java/com/spring_boot` and
+`com/chatgpt_db`). The Vert.x one (`com/vertx`, `com/lsmdb`) is LSM-DB.
 
-Performance tests -
+## Code
 
-Test 1 :
-~300K writes (key-value inserts) in 30 mins for 25k unique keys
-Following i, 25k reads in 3 minutes to verify if the database stored the latest values for the inserted keys.
-Resources assigned to database for this test -
-256 MB main memory
-2 CPUs
-8 GB storage
+| Part | Where |
+|---|---|
+| HTTP server and routes | [`com/vertx/http`](src/main/java/com/vertx/http) |
+| The tree: memtable, flush, reads | [`com/lsmdb/LSM.java`](src/main/java/com/lsmdb/LSM.java), [`service/LSMService.java`](src/main/java/com/lsmdb/service/LSMService.java) |
+| Write-ahead log | [`service/WriteAheadLog.java`](src/main/java/com/lsmdb/service/WriteAheadLog.java) |
+| Segments and their indexes | [`service/SegmentService.java`](src/main/java/com/lsmdb/service/SegmentService.java), [`entity/`](src/main/java/com/lsmdb/entity) |
+| Merge | [`service/MergeService.java`](src/main/java/com/lsmdb/service/MergeService.java), scheduled by [`vertx/scheduling`](src/main/java/com/vertx/scheduling) |
+| Recovery on start | [`StateLoader.java`](src/main/java/com/lsmdb/StateLoader.java) |
 
-Test 2:
-~100k writes (key-value inserts) in 200 secs
-Resources assigned to database for this test -
-1024 MB main memory
-4 CPUs
-8 GB storage
+## License
 
-## Testing 
-
-Tests are done using gatling - refer to repo https://github.com/ingaleniranjan365/key-value-database-performance-testing
+[Apache 2.0](LICENSE.md).
