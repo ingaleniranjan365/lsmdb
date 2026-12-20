@@ -2,6 +2,10 @@
 
 ### A key-value database in Java, built on a log-structured merge tree, that keeps the newest value for every key.
 
+[![LSM-DB explained in 3 minutes: a narrated, animated explainer](docs/video/lsmdb-explainer.png)](https://ingaleniranjan365.github.io/prodproxy/video/#lsmdb)
+
+*A 3-minute narrated explainer of how it works and what was fixed ([watch](https://ingaleniranjan365.github.io/prodproxy/video/#lsmdb), [download](docs/video/lsmdb-explainer.mp4)).*
+
 Written in 2023 for a database-building competition: store the latest value for each key, with values arriving out
 of order, using memory for only a quarter of the data, and survive restarts and crashes. In December 2026 it became
 the test bed for [prodproxy](https://github.com/ingaleniranjan365/prodproxy): AI coding agents were given its real
