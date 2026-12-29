@@ -11,6 +11,8 @@ of order, using memory for only a quarter of the data, and survive restarts and 
 the test bed for [prodproxy](https://github.com/ingaleniranjan365/prodproxy): AI coding agents were given its real
 bugs, under production-like traffic, and a hidden judge tested their fixes. The fixes that held are on `main`.
 
+The story of the competition: [ChatGPT vs me: implementing a database from scratch](https://medium.com/@ingaleniranjan365/chatgpt-vs-me-implementing-a-database-from-scratch-4c8215011b19), on Medium.
+
 ![How LSM-DB stores and finds values: writes go to the log and the memtable, then to segment files; reads check the memtable, then segments newest first; a merge and a recovery step run alongside](docs/img/architecture.svg)
 
 ## Quick start
@@ -89,4 +91,4 @@ The repository also holds two earlier variants from the competition (`src/main/j
 
 ## License
 
-[Apache 2.0](LICENSE.md).
+[Apache 2.0](LICENSE.md). Made by [Niranjan Ingale](https://niranjan-ingale.web.app/).
