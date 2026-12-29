@@ -1,0 +1,9 @@
+[project]
+name = "lsmdb-experiments"
+version = "0.1.0"
+description = "Measurement scripts for LSM-DB (Python standard library only)"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false
